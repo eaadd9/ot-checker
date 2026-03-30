@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>トレーニング疲労チェッカー</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#13131f;}</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo, useRef, useEffect, useCallback } = React;
+
+const BASE_ACTIVITIES = [
+  { id: "rest",  label: "休息",         type: "rest",     interfere: false, color: "#8395a7" },
+  { id: "dead",  label: "デッドリフト", type: "strength", interfere: true,  color: "#ff6b6b" },
+  { id: "squat", label: "スクワット",   type: "strength", interfere: true,  color: "#ff9f43" },
+  { id: "bench", label: "ベンチプレス", type: "strength", interfere: false, color: "#ffd32a" },
+  { id: "run",   label: "ラン",         type: "cardio",   interfere: true,  color: "#54a0ff" },
+];
+
+const OT_3 = { safe: 4, caution: 8 };
+const OT_4 = { safe: 6, caution: 11 };
+
+const COLOR_STOPS = [
+  [0xfe, 0xd3, 0x30],
+  [0xff, 0x9f, 0x43],
+  [0xff, 0x6b, 0x6b],
+  [0xff, 0x6b, 0x6b],
+];
+function scoreColor(score, th, override = null) {
+  if (override) return override;
+  if (score <= th.safe) return "#26de81";
+  const max = th.caution + 4;
+  const t = Math.min((score - th.safe) / (max - th.safe), 1);
+  const seg = COLOR_STOPS.length - 1;
+  const idx = Math.min(Math.floor(t * seg), seg - 1);
+  const frac = t * seg - idx;
+  const a = COLOR_STOPS[idx], b = COLOR_STOPS[idx + 1];
+  const r = Math.round(a[0] + (b[0] - a[0]) * frac);
+  const g = Math.round(a[1] + (b[1] - a[1]) * frac);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * frac);
+  return `#${r.toString(16).padStart(2,"0")}${g.toString(16).padStart(2,"0")}${bl.toString(16).padStart(2,"0")}`;
+}
+
+function otStatus(score, highInterfereCount = 0, numDays = 3, highLowerConsecutive = false) {
+  const th = numDays >= 4 ? OT_4 : OT_3;
+  if (highLowerConsecutive) return { label: "危険", color: "#ff6b6b", track: "#cc0000" };
+  if (highInterfereCount >= Math.ceil(numDays * 0.75)) return { label: "危険", color: "#ff6b6b", track: "#cc0000" };
+  if (highInterfereCount >= 2 && score <= th.safe) return { label: "注意", color: "#fed330", track: "#c49b00" };
+  if (score <= th.safe)    return { label: "良好", color: "#26de81", track: "#05a146" };
+  if (score <= th.caution) return { label: "注意", color: "#fed330", track: "#c49b00" };
+  return                          { label: "危険", color: "#ff6b6b", track: "#cc0000" };
+}
+
+function getInterferingSlots(slots) {
+  return slots.filter(s => {
+    const act = BASE_ACTIVITIES.find(a => a.id === s.activityId);
+    return act && act.interfere && act.type !== "rest" && s.intensity > 0;
+  });
+}
+function hasBenchHigh(slots) {
+  return slots.some(s => {
+    const act = BASE_ACTIVITIES.find(a => a.id === s.activityId);
+    return act && !act.interfere && act.type !== "rest" && s.intensity === 3;
+  });
+}
+function sameDayMultiplier(slots) {
+  const inf = getInterferingSlots(slots);
+  const hi = inf.filter(s => s.intensity === 3).length;
+  const mi = inf.filter(s => s.intensity === 2).length;
+  const benchHigh = hasBenchHigh(slots);
+  if (inf.length >= 2) {
+    if (hi >= 2)            return 2.0;
+    if (hi >= 1 && mi >= 1) return 1.5;
+  }
+  if (benchHigh && hi >= 1) return 1.5;
+  return 1.0;
+}
+function carryOverMultiplier(prevSlots) {
+  if (!prevSlots) return 1.0;
+  const inf = getInterferingSlots(prevSlots);
+  const hi  = inf.filter(s => s.intensity === 3);
+  const mi  = inf.filter(s => s.intensity === 2);
+  const bh  = hasBenchHigh(prevSlots);
+  if (hi.length >= 2) return 2.0;
+  if (hi.length >= 1 && mi.length >= 1) return 1.5;
+  if (hi.length === 1 && mi.length === 0) return 1.5;
+  if (bh) return 1.2;
+  return 1.0;
+}
+function rawDayScore(slots) {
+  return slots.reduce((sum, { activityId, intensity }) => {
+    const act = BASE_ACTIVITIES.find(a => a.id === activityId);
+    return sum + (act?.type !== "rest" ? intensity : 0);
+  }, 0);
+}
+function effectiveDayScore(slots, prevSlots) {
+  const raw = rawDayScore(slots);
+  const sd  = sameDayMultiplier(slots);
+  const co  = carryOverMultiplier(prevSlots);
+  return Math.round(raw * Math.max(sd, co) * 10) / 10;
+}
+function multiplierLabel(slots, prevSlots) {
+  const sd = sameDayMultiplier(slots);
+  const co = carryOverMultiplier(prevSlots);
+  const mult = Math.max(sd, co);
+  if (mult === 1.0) return null;
+  let reason = "";
+  if (sd >= co) {
+    const inf = getInterferingSlots(slots);
+    const hi = inf.filter(s => s.intensity === 3).length;
+    const mi = inf.filter(s => s.intensity === 2).length;
+    const benchHigh = hasBenchHigh(slots);
+    if (sd === 2.0) reason = "同日 高×高";
+    else if (hi >= 1 && mi >= 1 && inf.length >= 2) reason = "同日 高×中";
+    else if (benchHigh && hi >= 1) reason = "同日 ベンチ高+干渉高";
+    else reason = "同日 高×中";
+  } else {
+    reason = co === 2.0 ? "連日 高×高" : co === 1.5 ? "連日 高/高×中" : "前日ベンチ高";
+  }
+  return { mult, reason };
+}
+
+const DRUM_H = 60, VISIBLE = 5;
+function DrumRoll({ activities, selected, onSelect }) {
+  const getIdx = id => Math.max(0, activities.findIndex(a => a.id === id));
+  const currentIdx = useRef(getIdx(selected));
+  const [displayIdx, setDisplayIdx] = useState(currentIdx.current);
+  const [rawOffset, setRawOffset]   = useState(0);
+  const dragging = useRef(false), startY = useRef(0), drumRef = useRef(null);
+
+  useEffect(() => {
+    const i = getIdx(selected);
+    currentIdx.current = i; setDisplayIdx(i); setRawOffset(0);
+  }, [selected]);
+
+  const liveIdx = useCallback(dy =>
+    Math.max(0, Math.min(activities.length - 1, currentIdx.current - Math.round(dy / DRUM_H)))
+  , [activities.length]);
+
+  const commit = useCallback(dy => {
+    const idx = liveIdx(dy);
+    currentIdx.current = idx; setDisplayIdx(idx); setRawOffset(0);
+    dragging.current = false; onSelect(activities[idx].id);
+  }, [activities, liveIdx, onSelect]);
+
+  useEffect(() => {
+    const el = drumRef.current; if (!el) return;
+    const onTS = e => { e.preventDefault(); dragging.current = true; startY.current = e.touches[0].clientY; };
+    const onTM = e => { e.preventDefault(); if (!dragging.current) return; const dy = e.touches[0].clientY - startY.current; setRawOffset(dy); setDisplayIdx(liveIdx(dy)); };
+    const onTE = e => { e.preventDefault(); if (!dragging.current) return; commit(e.changedTouches[0].clientY - startY.current); };
+    el.addEventListener("touchstart", onTS, { passive: false });
+    el.addEventListener("touchmove",  onTM, { passive: false });
+    el.addEventListener("touchend",   onTE, { passive: false });
+    el.addEventListener("touchcancel",onTE, { passive: false });
+    return () => { el.removeEventListener("touchstart",onTS); el.removeEventListener("touchmove",onTM); el.removeEventListener("touchend",onTE); el.removeEventListener("touchcancel",onTE); };
+  }, [activities, commit, liveIdx]);
+
+  const onPD = e => { dragging.current = true; startY.current = e.clientY; e.currentTarget.setPointerCapture(e.pointerId); };
+  const onPM = e => { if (!dragging.current) return; const dy = e.clientY - startY.current; setRawOffset(dy); setDisplayIdx(liveIdx(dy)); };
+  const onPU = e => { if (!dragging.current) return; commit(e.clientY - startY.current); };
+  const onWheel = e => { e.preventDefault(); const next = Math.max(0,Math.min(activities.length-1,currentIdx.current+(e.deltaY>0?1:-1))); currentIdx.current=next; setDisplayIdx(next); onSelect(activities[next].id); };
+
+  const act = activities[displayIdx] || activities[0];
+  const translateY = dragging.current
+    ? (Math.floor(VISIBLE/2) - currentIdx.current) * DRUM_H + rawOffset
+    : (Math.floor(VISIBLE/2) - displayIdx) * DRUM_H;
+
+  return (
+    <div ref={drumRef} onPointerDown={onPD} onPointerMove={onPM} onPointerUp={onPU} onPointerCancel={onPU} onWheel={onWheel}
+      style={{ height:DRUM_H*VISIBLE,overflow:"hidden",position:"relative",cursor:"ns-resize",userSelect:"none",WebkitUserSelect:"none",touchAction:"none" }}>
+      <div style={{ position:"absolute",top:"50%",left:0,right:0,height:DRUM_H,transform:"translateY(-50%)",background:act.color+"22",borderTop:`1.5px solid ${act.color}88`,borderBottom:`1.5px solid ${act.color}88`,pointerEvents:"none",zIndex:2 }} />
+      <div style={{ position:"absolute",top:0,left:0,right:0,transform:`translateY(${translateY}px)`,transition:dragging.current?"none":"transform 0.25s cubic-bezier(0.34,1.4,0.64,1)",pointerEvents:"none" }}>
+        {activities.map((a,i)=>(
+          <div key={a.id} style={{ height:DRUM_H,display:"flex",alignItems:"center",justifyContent:"center",fontSize:i===displayIdx?22:15,fontWeight:i===displayIdx?900:500,color:i===displayIdx?a.color:"#555",fontFamily:"'Courier New',monospace",transition:"color 0.15s,font-size 0.15s" }}>{a.label}</div>
+        ))}
+      </div>
+      <div style={{ position:"absolute",top:0,left:0,right:0,height:72,background:"linear-gradient(to bottom,#1e1e2e,transparent)",pointerEvents:"none",zIndex:3 }} />
+      <div style={{ position:"absolute",bottom:0,left:0,right:0,height:72,background:"linear-gradient(to top,#1e1e2e,transparent)",pointerEvents:"none",zIndex:3 }} />
+    </div>
+  );
+}
+
+function OverlayPicker({ activities, selected, onSelect, onClose }) {
+  const [current, setCurrent] = useState(selected);
+  const act = activities.find(a => a.id === current) || activities[activities.length - 1];
+  return (
+    <div onClick={onClose} style={{ position:"fixed",inset:0,background:"#000000e8",display:"flex",alignItems:"center",justifyContent:"center",zIndex:500,backdropFilter:"blur(8px)" }}>
+      <div onClick={e=>e.stopPropagation()} style={{ width:300,background:"#1e1e2e",borderRadius:20,border:`1.5px solid ${act.color}66`,overflow:"hidden",boxShadow:`0 0 60px ${act.color}33,0 32px 80px #000000bb`,display:"flex",flexDirection:"column" }}>
+        <div style={{ padding:"14px 20px 12px",borderBottom:"1px solid #2e2e3e",display:"flex",justifyContent:"space-between",alignItems:"center" }}>
+          <span style={{ fontSize:10,color:"#8395a7",letterSpacing:"0.15em" }}>ACTIVITY SELECT</span>
+          <button onClick={onClose} style={{ background:"transparent",border:"none",color:"#8395a7",fontSize:20,cursor:"pointer",lineHeight:1,padding:"0 2px" }}>✕</button>
+        </div>
+        <DrumRoll activities={activities} selected={current} onSelect={setCurrent} />
+        <div style={{ padding:"12px 20px 18px",borderTop:"1px solid #2e2e3e" }}>
+          <button onClick={()=>{onSelect(current);onClose();}} style={{ width:"100%",padding:"14px 0",background:act.type==="rest"?"#3d3d4e":act.color,border:"none",borderRadius:10,color:act.type==="rest"?"#aaa":"#000",fontFamily:"'Courier New',monospace",fontSize:16,fontWeight:900,cursor:"pointer",letterSpacing:"0.06em",boxShadow:act.type!=="rest"?`0 4px 24px ${act.color}66`:"none" }}>{act.label}　を選択</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MiniSlot({ selected, onTap, isRest }) {
+  const act = BASE_ACTIVITIES.find(a => a.id === selected) || BASE_ACTIVITIES[BASE_ACTIVITIES.length-1];
+  if (isRest) {
+    return (
+      <button onClick={onTap} style={{ flex:1,height:44,minWidth:0,background:"#252535",border:"1.5px dashed #666677",borderRadius:8,display:"flex",alignItems:"center",justifyContent:"center",gap:8,cursor:"pointer",transition:"all 0.2s" }}
+      onPointerEnter={e=>{e.currentTarget.style.background="#2e2e3e";e.currentTarget.style.borderColor="#999aaa";}}
+      onPointerLeave={e=>{e.currentTarget.style.background="#252535";e.currentTarget.style.borderColor="#666677";}}>
+        <span style={{ fontSize:16,color:"#999aaa" }}>＋</span>
+        <span style={{ fontSize:12,fontWeight:700,color:"#999aaa",fontFamily:"'Courier New',monospace",letterSpacing:"0.05em" }}>種目を選択</span>
+      </button>
+    );
+  }
+  return (
+    <button onClick={onTap} style={{ flex:1,height:44,minWidth:0,background:act.color+"18",border:`1.5px solid ${act.color+"99"}`,borderRadius:8,display:"flex",alignItems:"center",justifyContent:"space-between",cursor:"pointer",padding:"0 10px",transition:"all 0.2s" }}
+    onPointerEnter={e=>{e.currentTarget.style.background=act.color+"28";e.currentTarget.style.borderColor=act.color;}}
+    onPointerLeave={e=>{e.currentTarget.style.background=act.color+"18";e.currentTarget.style.borderColor=act.color+"99";}}>
+      <span style={{ fontSize:13,fontWeight:800,color:act.color,fontFamily:"'Courier New',monospace",letterSpacing:"0.03em",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{act.label}</span>
+      <span style={{ fontSize:11,color:act.color+"aa",flexShrink:0,marginLeft:4 }}>✎</span>
+    </button>
+  );
+}
+
+function IntensityPicker({ value, onChange, color, disabled }) {
+  if (disabled) return null;
+  const levels = [{ v: 1, label: "低" },{ v: 2, label: "中" },{ v: 3, label: "高" }];
+  return (
+    <div style={{ display:"flex",gap:5 }}>
+      {levels.map(({ v, label }) => {
+        const active = value >= v;
+        return (
+          <button key={v} onClick={() => onChange(value === v ? 0 : v)} style={{ flex:1,height:30,padding:0,borderRadius:6,border:`1.5px solid ${active?color:"#3d3d4e"}`,background:active?color+"22":"transparent",color:active?color:"#555",fontFamily:"'Courier New',monospace",fontSize:11,fontWeight:800,cursor:"pointer",transition:"all 0.15s",boxShadow:active?`0 0 8px ${color}44`:"none",letterSpacing:"0.05em" }}>{label}</button>
+        );
+      })}
+    </div>
+  );
+}
+
+function TimelineArrow({ mult }) {
+  if (!mult) return (
+    <div style={{ display:"flex",alignItems:"center",justifyContent:"center",height:16,margin:"0 20px" }}>
+      <div style={{ width:2,height:"100%",background:"#2e2e3e",borderRadius:1 }} />
+    </div>
+  );
+  const color = mult.mult >= 2 ? "#ff6b6b" : mult.mult >= 1.5 ? "#ff9f43" : "#ffd32a";
+  return (
+    <div style={{ display:"flex",flexDirection:"column",alignItems:"center",gap:2,padding:"2px 0",margin:"0 20px" }}>
+      <div style={{ width:2,height:8,background:color,borderRadius:1 }} />
+      <div style={{ fontSize:9,color,fontWeight:800,background:color+"18",border:`1px solid ${color}44`,borderRadius:4,padding:"1px 6px",whiteSpace:"nowrap",letterSpacing:"0.06em" }}>↓ ×{mult.mult} {mult.reason}</div>
+      <div style={{ width:2,height:8,background:color,borderRadius:1 }} />
+    </div>
+  );
+}
+
+function DayCard({ dayIdx, label, slots, eff, mult, isFuture, onOpenOverlay, onAddSlot, onRemoveSlot, onUpdateSlot }) {
+  const domSlot = slots.find(s => { const a=BASE_ACTIVITIES.find(x=>x.id===s.activityId); return a&&a.type!=="rest"&&s.intensity>0; });
+  const cardColor = domSlot ? (BASE_ACTIVITIES.find(a=>a.id===domSlot.activityId)?.color||"#8395a7") : "#8395a7";
+  const isAllRest = !domSlot;
+  return (
+    <div style={{ padding:isAllRest?"8px 12px":"10px 12px",background:isFuture?"#191926":"#1e1e2e",border:`1px solid ${isAllRest?"#2e2e3e":isFuture?"#54a0ff44":cardColor+"55"}`,borderRadius:10,boxShadow:isFuture?"0 0 0 1px #54a0ff11, inset 0 0 24px #54a0ff06":isAllRest?"none":`0 0 20px ${cardColor}12`,position:"relative" }}>
+      <div style={{ display:"flex",gap:8,alignItems:"center" }}>
+        <div style={{ fontSize:11,fontWeight:900,width:36,flexShrink:0,color:isAllRest?"#8395a7":isFuture?"#54a0ffaa":cardColor,lineHeight:1.3,textAlign:"center" }}>{label}</div>
+        <div style={{ flex:1,display:"flex",gap:6,flexWrap:"wrap",minWidth:0 }}>
+          {slots.map(slot=>{
+            const act = BASE_ACTIVITIES.find(a=>a.id===slot.activityId)||BASE_ACTIVITIES[BASE_ACTIVITIES.length-1];
+            const slotIsRest = act.type==="rest";
+            return (
+              <div key={slot.id} style={{ display:"flex",flexDirection:"column",gap:5,flex:"1 1 100px",minWidth:0 }}>
+                <div style={{ display:"flex",gap:4,alignItems:"center" }}>
+                  <MiniSlot selected={slot.activityId} onTap={()=>onOpenOverlay(slot.id)} isRest={slotIsRest} />
+                  {slots.length>1&&(
+                    <button onClick={()=>onRemoveSlot(slot.id)} style={{ width:20,height:20,borderRadius:"50%",flexShrink:0,border:"1.5px solid #3d3d4e",background:"transparent",color:"#8395a7",fontSize:14,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center",lineHeight:1,padding:0,transition:"all 0.15s" }}
+                      onPointerEnter={e=>{e.currentTarget.style.borderColor="#ff6b6b";e.currentTarget.style.color="#ff6b6b";}}
+                      onPointerLeave={e=>{e.currentTarget.style.borderColor="#3d3d4e";e.currentTarget.style.color="#8395a7";}}>−</button>
+                  )}
+                </div>
+                {!slotIsRest && <IntensityPicker value={slot.intensity} onChange={v=>onUpdateSlot(slot.id,{intensity:v})} color={act.color} disabled={false} />}
+              </div>
+            );
+          })}
+        </div>
+        <div style={{ display:"flex",flexDirection:"column",alignItems:"flex-end",gap:2,flexShrink:0,minWidth:52 }}>
+          <span style={{ fontSize:13,fontWeight:800,color:isAllRest?"#3d3d4e":isFuture?"#54a0ff":cardColor }}>{isAllRest?"—":`${eff}pt`}</span>
+          {mult&&(<span style={{ fontSize:8,color:mult.mult>=2?"#ff6b6b":mult.mult>=1.5?"#ff9f43":"#ffd32a",background:"#2e2e3e",borderRadius:3,padding:"1px 5px",whiteSpace:"nowrap",fontWeight:700 }}>×{mult.mult} {mult.reason}</span>)}
+        </div>
+        <button onClick={onAddSlot} style={{ flexShrink:0,borderRadius:8,border:"1.5px dashed #3d3d4e",background:"transparent",color:"#555",fontSize:10,fontWeight:700,cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",lineHeight:1,padding:"6px 8px",gap:2,transition:"all 0.15s",fontFamily:"'Courier New',monospace" }}
+          onPointerEnter={e=>{e.currentTarget.style.borderColor="#54a0ff";e.currentTarget.style.color="#54a0ff";}}
+          onPointerLeave={e=>{e.currentTarget.style.borderColor="#3d3d4e";e.currentTarget.style.color="#555";}}>
+          <span style={{ fontSize:18,lineHeight:1 }}>+</span>
+          <span style={{ fontSize:8,letterSpacing:"0.05em" }}>追加</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const makeSlot = () => ({ id:`s_${Date.now()}_${Math.random()}`, activityId:"rest", intensity:0 });
+const LABELS = ["1日目","2日目","3日目","4日目"];
+
+function App() {
+  const [days, setDays]             = useState([[makeSlot()],[makeSlot()],[makeSlot()]]);
+  const [has4th, setHas4th]         = useState(false);
+  const [overlay, setOverlay]       = useState(null);
+  const [showLegend, setShowLegend] = useState(false);
+  const [showGuide, setShowGuide]   = useState(false);
+  const [showHow, setShowHow]       = useState(false);
+
+  const numDays = has4th ? 4 : 3;
+
+  function add4th() {
+    setDays(prev => prev.length < 4 ? [...prev, [makeSlot()]] : prev);
+    setHas4th(true);
+  }
+  function remove4th() {
+    setHas4th(false);
+    setDays(prev => prev.slice(0,3));
+  }
+  function updateSlot(dayIdx, slotId, patch) {
+    setDays(prev => prev.map((slots,i) => i!==dayIdx ? slots : slots.map(s => s.id!==slotId ? s : {...s,...patch})));
+  }
+  function addSlot(dayIdx) {
+    setDays(prev => prev.map((slots,i) => i!==dayIdx ? slots : [...slots, makeSlot()]));
+  }
+  function removeSlot(dayIdx, slotId) {
+    setDays(prev => prev.map((slots,i) => {
+      if (i!==dayIdx||slots.length<=1) return slots;
+      return slots.filter(s=>s.id!==slotId);
+    }));
+  }
+  function handleConfirm(actId) {
+    if (!overlay) return;
+    const act = BASE_ACTIVITIES.find(a=>a.id===actId);
+    updateSlot(overlay.dayIdx, overlay.slotId, { activityId:actId, intensity:act?.type==="rest"?0:1 });
+    setOverlay(null);
+  }
+
+  const overlaySlot = overlay ? days[overlay.dayIdx]?.find(s=>s.id===overlay.slotId) : null;
+  const activeDays  = days.slice(0, numDays);
+
+  const dayScores = useMemo(() => activeDays.map((slots,i) => {
+    const prev = i>0 ? activeDays[i-1] : null;
+    return {
+      eff:  effectiveDayScore(slots, prev),
+      mult: multiplierLabel(slots, prev),
+      nextMult: i<numDays-1 ? multiplierLabel(activeDays[i+1], slots) : null,
+    };
+  }), [activeDays, numDays]);
+
+  const stats = useMemo(() => {
+    let s=0,c=0,total=0,highInterfereCount=0;
+    const lowerHighDays = activeDays.map(slots =>
+      slots.some(({activityId,intensity}) => (activityId==="dead"||activityId==="squat") && intensity===3)
+    );
+    const highLowerConsecutive = lowerHighDays.some((v,i) => v && i>0 && lowerHighDays[i-1]);
+    activeDays.forEach((slots,i) => {
+      const {eff} = dayScores[i];
+      if (slots.some(({activityId,intensity})=>{ const a=BASE_ACTIVITIES.find(x=>x.id===activityId); return a&&a.interfere&&intensity===3; })) highInterfereCount++;
+      const rawS = slots.reduce((sum,{activityId,intensity})=>{ const a=BASE_ACTIVITIES.find(x=>x.id===activityId); return sum+(a?.type==="strength"?intensity:0); },0);
+      const rawC = slots.reduce((sum,{activityId,intensity})=>{ const a=BASE_ACTIVITIES.find(x=>x.id===activityId); return sum+(a?.type==="cardio"?intensity:0); },0);
+      const rawTotal=rawS+rawC; const m=rawTotal>0?eff/rawTotal:1;
+      s+=rawS*m; c+=rawC*m; total+=eff;
+    });
+    return { s:Math.round(s*10)/10, c:Math.round(c*10)/10, tot:Math.round(total*10)/10, sPct:total>0?Math.round(s/total*100):0, cPct:total>0?Math.round(c/total*100):0, highInterfereCount, highLowerConsecutive };
+  }, [activeDays, dayScores]);
+
+  const ot      = otStatus(stats.tot, stats.highInterfereCount, numDays, stats.highLowerConsecutive);
+  const th      = numDays>=4 ? OT_4 : OT_3;
+  const sc      = scoreColor(stats.tot, th, stats.highLowerConsecutive ? "#ff6b6b" : null);
+  const barMax  = th.caution * 1.5;
+  const barW    = Math.min(stats.tot / barMax * 100, 100);
+  const safePct = Math.round(th.safe / barMax * 100 * 0.7);
+  const cautPct = Math.round(th.caution / barMax * 100 * 1.15);
+  const barGrad = `linear-gradient(90deg,#26de81,#fed330 ${safePct}%,#ff6b6b ${cautPct}%)`;
+
+  return (
+    <div style={{ minHeight:"100vh",background:"#13131f",color:"#dfe6e9",fontFamily:"'Courier New',monospace",padding:"20px 12px 56px",boxSizing:"border-box" }}>
+      {overlay&&overlaySlot&&(
+        <OverlayPicker activities={BASE_ACTIVITIES} selected={overlaySlot.activityId} onSelect={handleConfirm} onClose={()=>setOverlay(null)} />
+      )}
+
+      {showGuide && (
+        <div onClick={()=>setShowGuide(false)} style={{ position:"fixed",inset:0,background:"#000000ee",display:"flex",alignItems:"center",justifyContent:"center",zIndex:500,backdropFilter:"blur(8px)" }}>
+          <div onClick={e=>e.stopPropagation()} style={{ width:320,background:"#1e1e2e",borderRadius:20,border:"1.5px solid #54a0ff44",overflow:"hidden",boxShadow:"0 0 60px #54a0ff22,0 32px 80px #000000bb" }}>
+            <div style={{ padding:"14px 20px 12px",borderBottom:"1px solid #2e2e3e",display:"flex",justifyContent:"space-between",alignItems:"center" }}>
+              <span style={{ fontSize:10,color:"#54a0ff",letterSpacing:"0.15em",fontWeight:700 }}>強度の目安</span>
+              <button onClick={()=>setShowGuide(false)} style={{ background:"transparent",border:"none",color:"#8395a7",fontSize:20,cursor:"pointer",lineHeight:1,padding:"0 2px" }}>✕</button>
+            </div>
+            <div style={{ padding:"16px 20px 20px",display:"flex",flexDirection:"column",gap:14 }}>
+              {[
+                { label:"高",color:"#ff6b6b", lines:["神経系への強い刺激を伴うセッション。","・筋力トレーニング：1〜3RMに相当する高重量（RPE 9〜10）","・有酸素：LT走（乳酸閾値付近のペース）やインターバル走"] },
+                { label:"中",color:"#ff9f43", lines:["適度な疲労が残るセッション。","・筋力トレーニング：1RMの60〜80%で5rep以上（RPE 7〜8）","・有酸素：テンポ走やミドルペース走"] },
+                { label:"低",color:"#26de81", lines:["回復の妨げにならない軽負荷のセッション。","・筋力トレーニング：ウォームアップ、軽い補助種目（RPE 5〜6）","・有酸素：ジョグ、ウォーキング"] },
+              ].map(({label,color,lines})=>(
+                <div key={label}>
+                  <div style={{ display:"flex",alignItems:"center",gap:8,marginBottom:6 }}>
+                    <div style={{ width:32,height:26,borderRadius:6,background:color+"22",border:`1.5px solid ${color}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color,fontWeight:900,fontFamily:"'Courier New',monospace" }}>{label}</div>
+                    <div style={{ width:1,height:20,background:"#2e2e3e" }} />
+                    <span style={{ fontSize:10,color,fontWeight:700 }}>{label==="高"?"高強度":label==="中"?"中強度":"低強度"}</span>
+                  </div>
+                  <div style={{ display:"flex",flexDirection:"column",gap:3 }}>
+                    {lines.map((l,i)=>(<div key={i} style={{ fontSize:11,color:i===0?"#ccc":"#8395a7",lineHeight:1.6,paddingLeft:i>0?8:0 }}>{l}</div>))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div style={{ maxWidth:480,margin:"0 auto" }}>
+        <div style={{ marginBottom:18 }}>
+          <div style={{ fontSize:9,color:"#54a0ff",letterSpacing:"0.2em",marginBottom:6,fontWeight:700 }}>{numDays}-DAY FATIGUE CHECKER</div>
+          <div style={{ fontSize:22,fontWeight:900,color:"#fff",letterSpacing:"-0.02em",lineHeight:1.1,marginBottom:12 }}>トレーニング疲労<br/>チェッカー</div>
+          <div style={{ background:"#1a1a2a",borderRadius:10,border:"1px solid #2a2a3e",overflow:"hidden" }}>
+            <button onClick={()=>setShowHow(v=>!v)} style={{ width:"100%",padding:"12px 14px",background:"transparent",border:"none",display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer" }}>
+              <span style={{ fontSize:10,color:"#54a0ff",letterSpacing:"0.15em",fontWeight:700 }}>HOW TO USE</span>
+              <span style={{ fontSize:11,color:"#54a0ff88",transition:"transform 0.2s",display:"inline-block",transform:showHow?"rotate(180deg)":"rotate(0deg)" }}>▾</span>
+            </button>
+            {showHow && (
+              <div style={{ padding:"0 14px 14px",borderTop:"1px solid #2a2a3e",display:"flex",flexDirection:"column",gap:9 }}>
+                {[
+                  ["① 種目を選択", "各日のボタンをタップして種目を選ぶ"],
+                  ["② 強度を設定", "低／中／高で当日の負荷感を入力する"],
+                  ["③ 判定を確認", "下のスコアとゲージでOTリスクを確認"],
+                ].map(([step, desc]) => (
+                  <div key={step} style={{ display:"flex",alignItems:"baseline",gap:8,marginTop:step==="① 種目を選択"?10:0 }}>
+                    <span style={{ fontSize:13,fontWeight:800,color:"#7ab8ff",whiteSpace:"nowrap",fontFamily:"'Courier New',monospace" }}>{step}</span>
+                    <span style={{ fontSize:13,color:"#c8d8f0",lineHeight:1.5 }}>{desc}</span>
+                  </div>
+                ))}
+                <div style={{ display:"flex",alignItems:"center",gap:6,marginTop:2 }}>
+                  <span style={{ fontSize:12,color:"#8395a7" }}>強度の目安は</span>
+                  <button onClick={()=>setShowGuide(true)} style={{ display:"flex",alignItems:"center",gap:3,background:"transparent",border:"none",padding:0,cursor:"pointer" }}>
+                    <span style={{ fontSize:12,color:"#7ab8ff",textDecoration:"underline" }}>こちら</span>
+                    <span style={{ width:17,height:17,borderRadius:"50%",border:"1px solid #54a0ff88",background:"transparent",color:"#7ab8ff",fontSize:10,fontWeight:900,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'Courier New',monospace" }}>?</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display:"flex",flexDirection:"column",gap:0,marginBottom:12 }}>
+          {activeDays.map((slots,dayIdx)=>(
+            <div key={dayIdx}>
+              <DayCard dayIdx={dayIdx} label={LABELS[dayIdx]} slots={slots} eff={dayScores[dayIdx].eff} mult={dayScores[dayIdx].mult} isFuture={dayIdx===3} onOpenOverlay={slotId=>setOverlay({dayIdx,slotId})} onAddSlot={()=>addSlot(dayIdx)} onRemoveSlot={slotId=>removeSlot(dayIdx,slotId)} onUpdateSlot={(slotId,patch)=>updateSlot(dayIdx,slotId,patch)} />
+              {dayIdx<numDays-1&&<TimelineArrow mult={dayScores[dayIdx].nextMult} />}
+            </div>
+          ))}
+        </div>
+
+        {!has4th ? (
+          <button onClick={add4th} style={{ width:"100%",padding:"13px 0",marginBottom:20,background:"#54a0ff12",border:"1.5px dashed #54a0ffaa",borderRadius:10,color:"#54a0ffcc",fontFamily:"'Courier New',monospace",fontSize:13,fontWeight:700,cursor:"pointer",letterSpacing:"0.1em",transition:"all 0.2s" }}
+          onPointerEnter={e=>{e.currentTarget.style.borderColor="#54a0ff";e.currentTarget.style.color="#54a0ff";e.currentTarget.style.background="#54a0ff22";}}
+          onPointerLeave={e=>{e.currentTarget.style.borderColor="#54a0ffaa";e.currentTarget.style.color="#54a0ffcc";e.currentTarget.style.background="#54a0ff12";}}>＋ 4日目を追加（プラン）</button>
+        ):(
+          <button onClick={remove4th} style={{ width:"100%",padding:"9px 0",marginBottom:20,background:"transparent",border:"1px solid #ff6b6b2a",borderRadius:8,color:"#ff6b6b55",fontFamily:"'Courier New',monospace",fontSize:11,fontWeight:700,cursor:"pointer",letterSpacing:"0.08em",transition:"all 0.2s" }}
+          onPointerEnter={e=>{e.currentTarget.style.borderColor="#ff6b6b77";e.currentTarget.style.color="#ff6b6b";}}
+          onPointerLeave={e=>{e.currentTarget.style.borderColor="#ff6b6b2a";e.currentTarget.style.color="#ff6b6b55";}}>✕ 4日目を削除</button>
+        )}
+
+        <div style={{ background:"#1e1e2e",border:`1px solid ${sc}44`,borderRadius:14,padding:"18px 18px" }}>
+          <div style={{ fontSize:10,color:"#54a0ff",letterSpacing:"0.18em",marginBottom:18,fontWeight:700 }}>{numDays}-DAY ANALYSIS</div>
+          <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-end",marginBottom:12 }}>
+            <div>
+              <div style={{ fontSize:10,color:"#8395a7",marginBottom:4 }}>{numDays}日間負荷スコア（干渉補正後）</div>
+              <div style={{ display:"flex",alignItems:"baseline",gap:10 }}>
+                <span style={{ fontSize:48,fontWeight:900,color:sc,lineHeight:1,textShadow:`0 0 30px ${sc}66` }}>{stats.tot}</span>
+                <span style={{ fontSize:12,color:sc,background:sc+"22",padding:"3px 10px",borderRadius:6,letterSpacing:"0.1em",fontWeight:800,border:`1px solid ${sc}44` }}>{ot.label}</span>
+              </div>
+            </div>
+            <div style={{ display:"flex",gap:4,alignItems:"flex-end",height:44 }}>
+              {activeDays.map((d,i)=>{
+                const {eff}=dayScores[i];
+                const dom=d.find(s=>{const a=BASE_ACTIVITIES.find(x=>x.id===s.activityId);return a&&a.type!=="rest"&&s.intensity>0;});
+                const col=dom?(BASE_ACTIVITIES.find(a=>a.id===dom.activityId)?.color||"#8395a7"):"#2e2e3e";
+                const isFuture=i===3;
+                return (
+                  <div key={i} style={{ width:20,display:"flex",flexDirection:"column",alignItems:"center",gap:3 }}>
+                    <div style={{ width:"100%",height:eff>0?`${Math.min((eff/8)*36,36)}px`:"3px",background:eff>0?col:"#2e2e3e",borderRadius:"3px 3px 0 0",transition:"height 0.3s ease",boxShadow:eff>0?`0 0 8px ${col}88`:"none",opacity:isFuture?0.6:1 }} />
+                    <div style={{ fontSize:9,color:isFuture?"#55556688":"#555",fontWeight:700 }}>{i+1}d</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div style={{ marginBottom:18 }}>
+            <div style={{ height:8,background:barGrad,borderRadius:99,position:"relative",overflow:"hidden" }}>
+              <div style={{ position:"absolute",right:0,top:0,bottom:0,width:`${100-barW}%`,background:"#13131fcc",transition:"width 0.5s ease" }} />
+            </div>
+            <div style={{ display:"flex",justifyContent:"space-between",marginTop:5 }}>
+              <span style={{ fontSize:9,color:"#26de8188" }}>良好 ≤{th.safe}</span>
+              <span style={{ fontSize:9,color:"#fed33088" }}>注意 ≤{th.caution}</span>
+              <span style={{ fontSize:9,color:"#ff6b6b88" }}>危険 ＞{th.caution}</span>
+            </div>
+          </div>
+
+          <div>
+            <div style={{ fontSize:11,color:"#8395a7",marginBottom:8,fontWeight:700 }}>ボリューム割合</div>
+            <div style={{ display:"flex",height:28,borderRadius:8,overflow:"hidden",gap:2 }}>
+              {stats.tot===0
+                ?<div style={{ flex:1,background:"#2e2e3e",display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,color:"#555" }}>種目を入力してください</div>
+                :<>
+                  {stats.sPct>0&&<div style={{ width:`${stats.sPct}%`,background:"#ff6b6b33",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color:"#ff6b6b",fontWeight:900,transition:"width 0.4s ease",border:"1px solid #ff6b6b44",borderRadius:6 }}>{stats.sPct>8&&`${stats.sPct}%`}</div>}
+                  {stats.cPct>0&&<div style={{ width:`${stats.cPct}%`,background:"#54a0ff33",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color:"#54a0ff",fontWeight:900,transition:"width 0.4s ease",border:"1px solid #54a0ff44",borderRadius:6 }}>{stats.cPct>8&&`${stats.cPct}%`}</div>}
+                </>
+              }
+            </div>
+            <div style={{ display:"flex",gap:20,marginTop:8 }}>
+              <span style={{ fontSize:11,color:"#ff6b6b",fontWeight:700 }}>■ 筋トレ {stats.s}pt</span>
+              <span style={{ fontSize:11,color:"#54a0ff",fontWeight:700 }}>■ 有酸素 {stats.c}pt</span>
+            </div>
+          </div>
+
+          {(stats.tot>th.safe||stats.highInterfereCount>=2||stats.highLowerConsecutive)&&(
+            <div style={{ marginTop:16,padding:"12px 14px",background:sc+"18",border:`1px solid ${sc}44`,borderRadius:8,fontSize:12,color:sc,lineHeight:1.8,fontWeight:600 }}>
+              {stats.highLowerConsecutive
+                ?"⚠ 下半身高強度が連日続いています。デッド・スクワットの連続高負荷は回復不足のリスク大です。"
+                :stats.highInterfereCount>=Math.ceil(numDays*0.75)||stats.tot>th.caution
+                  ?"⚠ オーバートレーニングのリスクあり。強度を下げるか、1〜2日の休養を強く推奨します。"
+                  :"▲ 負荷が蓄積しています。睡眠・栄養を意識し、次のセッションは強度を抑えてください。"
+              }
+            </div>
+          )}
+        </div>
+
+        <div style={{ marginTop:14,fontSize:9,color:"#3d3d4e",textAlign:"center" }}>
+          低=1pt / 中=2pt / 高=3pt　｜　干渉補正あり<br/>
+          3日: 良好≤4 / 注意≤8 / 危険＞8　　4日: 良好≤6 / 注意≤11 / 危険＞11
+        </div>
+
+        <div style={{ marginTop:16,background:"#1e1e2e",borderRadius:8,border:"1px solid #2e2e3e",overflow:"hidden" }}>
+          <button onClick={()=>setShowLegend(v=>!v)} style={{ width:"100%",padding:"9px 12px",background:"transparent",border:"none",display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer" }}>
+            <span style={{ fontSize:9,color:"#54a0ff",letterSpacing:"0.08em",fontWeight:700 }}>干渉補正ルール（タップで詳細）</span>
+            <span style={{ fontSize:11,color:"#54a0ff88",transition:"transform 0.2s",display:"inline-block",transform:showLegend?"rotate(180deg)":"rotate(0deg)" }}>▾</span>
+          </button>
+          {showLegend && (
+            <div style={{ padding:"0 12px 10px",borderTop:"1px solid #2e2e3e" }}>
+              <div style={{ display:"flex",flexWrap:"wrap",gap:"4px 16px",marginTop:8 }}>
+                {[["同日 高×高","×2.0","#ff6b6b"],["同日 高×中","×1.5","#ff9f43"],["同日 ベンチ高+干渉高","×1.5","#ff9f43"],["連日 高×高","×2.0","#ff6b6b"],["連日 高/高×中","×1.5","#ff9f43"],["前日高単体","×1.5","#ffd32a"],["前日ベンチ高","×1.2","#8395a7"]].map(([l,m,col])=>(
+                  <div key={l} style={{ display:"flex",alignItems:"center",gap:4 }}>
+                    <span style={{ fontSize:9,color:"#555" }}>{l}</span>
+                    <span style={{ fontSize:9,color:col,fontWeight:800 }}>{m}</span>
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginTop:6,fontSize:9,color:"#444" }}>干渉種目：デッド・スクワット・ラン　（ベンチ・バイクは非干渉）</div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
